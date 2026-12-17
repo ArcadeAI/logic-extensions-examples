@@ -24,7 +24,7 @@ ab_testing:
     enabled: true
     tool_registry:
         base_url: http://localhost:9099
-        api_key: arc_o1EsEp4AR6cYUhfaeq3FRcRh6xW257au78C4uWWH2iWMXH2Mh2jR
+        api_key: ""
     experiments:
         - name: Echo Test
           enabled: true
