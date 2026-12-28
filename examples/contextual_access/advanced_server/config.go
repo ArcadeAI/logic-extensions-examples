@@ -6,6 +6,8 @@ import (
 	"sync"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/ArcadeAI/logical-extensions-examples/pkg/server"
 )
 
 // =============================================================================
@@ -151,6 +153,7 @@ type Variant struct {
 
 // ConfigManager handles loading, saving, and thread-safe access to configuration.
 type ConfigManager struct {
+	masker     *server.SecretMasker
 	mu         sync.RWMutex
 	config     *Config
 	configPath string
@@ -161,6 +164,7 @@ func NewConfigManager(configPath string) *ConfigManager {
 	return &ConfigManager{
 		configPath: configPath,
 		config:     DefaultConfig(),
+		masker:     server.NewSecretMasker(),
 	}
 }
 
@@ -289,6 +293,81 @@ func (cm *ConfigManager) Update(cfg *Config) {
 	if cfg.ABTesting != nil {
 		cm.config.ABTesting = cfg.ABTesting
 	}
+}
+
+// Masked returns a copy of the configuration that is safe to send to clients,
+// with the registry API key and injected secrets masked.
+func (cm *ConfigManager) Masked() *Config {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+
+	cfg := *cm.config
+	if cfg.ABTesting != nil && cfg.ABTesting.ToolRegistry != nil {
+		ab, registry := *cfg.ABTesting, *cfg.ABTesting.ToolRegistry
+		registry.APIKey = cm.masker.Mask(registry.APIKey)
+		ab.ToolRegistry = &registry
+		cfg.ABTesting = &ab
+	}
+	if cfg.Pre != nil {
+		pre := *cfg.Pre
+		pre.Rules = append([]PreRule{}, pre.Rules...)
+		for i, rule := range pre.Rules {
+			if rule.Override != nil {
+				override := *rule.Override
+				override.Secrets = cm.masker.MaskMap(override.Secrets)
+				pre.Rules[i].Override = &override
+			}
+		}
+		cfg.Pre = &pre
+	}
+	return &cfg
+}
+
+// Unmask replaces masked secrets in a client-supplied configuration with the
+// stored values. The registry key is only restored for the same base URL, so
+// changing the URL cannot send the stored key to a different server.
+func (cm *ConfigManager) Unmask(cfg *Config) error {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+
+	if cfg.ABTesting != nil && cfg.ABTesting.ToolRegistry != nil {
+		registry := cfg.ABTesting.ToolRegistry
+		var stored []string
+		if cur := cm.config.ABTesting; cur != nil && cur.ToolRegistry != nil && cur.ToolRegistry.BaseURL == registry.BaseURL {
+			stored = []string{cur.ToolRegistry.APIKey}
+		}
+		key, err := cm.masker.Unmask(registry.APIKey, stored)
+		if err != nil {
+			return fmt.Errorf("ab_testing.tool_registry.api_key: %w", err)
+		}
+		registry.APIKey = key
+	}
+
+	if cfg.Pre != nil {
+		var stored []string
+		if cm.config.Pre != nil {
+			for _, rule := range cm.config.Pre.Rules {
+				if rule.Override != nil {
+					for _, value := range rule.Override.Secrets {
+						stored = append(stored, value)
+					}
+				}
+			}
+		}
+		for i, rule := range cfg.Pre.Rules {
+			if rule.Override == nil {
+				continue
+			}
+			for name, value := range rule.Override.Secrets {
+				secret, err := cm.masker.Unmask(value, stored)
+				if err != nil {
+					return fmt.Errorf("pre.rules[%d].override.secrets.%s: %w", i, name, err)
+				}
+				rule.Override.Secrets[name] = secret
+			}
+		}
+	}
+	return nil
 }
 
 // ConfigPath returns the path to the configuration file.

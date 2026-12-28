@@ -173,6 +173,13 @@ const dashboardHTML = `<!DOCTYPE html>
 </style>
 </head>
 <body>
+<div id="login" style="display:none;position:fixed;inset:0;z-index:1000;background:rgba(15,23,42,0.6);align-items:center;justify-content:center;">
+  <form id="loginForm" class="card" style="width:360px;">
+    <h3>Admin token</h3>
+    <input type="password" id="loginToken" autocomplete="off" aria-label="Admin token" placeholder="-admin-token, or -token if not set">
+    <button type="submit" class="btn btn-primary" style="margin-top:12px;">Sign in</button>
+  </form>
+</div>
 
 <div class="sidebar">
   <h1>Hook Server</h1>
@@ -409,11 +416,41 @@ function showToast(msg, type='success') {
 }
 
 // API helpers
+// The admin token stays in memory only, so it is gone when the page is reloaded.
+let adminToken = '';
+let loginPromise = null;
+
+function login() {
+  if (!loginPromise) {
+    loginPromise = new Promise(resolve => {
+      const overlay = document.getElementById('login');
+      const input = document.getElementById('loginToken');
+      overlay.style.display = 'flex';
+      input.value = '';
+      input.focus();
+      document.getElementById('loginForm').onsubmit = e => {
+        e.preventDefault();
+        adminToken = input.value;
+        overlay.style.display = 'none';
+        loginPromise = null;
+        resolve();
+      };
+    });
+  }
+  return loginPromise;
+}
+
 async function api(method, path, body) {
-  const opts = { method, headers: { 'Content-Type': 'application/json' } };
-  if (body) opts.body = JSON.stringify(body);
-  const res = await fetch('/api' + path, opts);
-  return res.json();
+  for (;;) {
+    const sentToken = adminToken;
+    const opts = { method, headers: { 'Content-Type': 'application/json' } };
+    if (sentToken) opts.headers['Authorization'] = 'Bearer ' + sentToken;
+    if (body) opts.body = JSON.stringify(body);
+    const res = await fetch('/api' + path, opts);
+    if (res.status !== 401) return res.json();
+    // Another request may have logged in while this one was in flight.
+    if (sentToken === adminToken) await login();
+  }
 }
 
 // Load config on startup
@@ -452,7 +489,7 @@ function renderAccessRules() {
         <div><span class="rule-field">Tool</span><br><span class="rule-value">${escapeHtml(r.tool || '*')}</span></div>
       </div>
       <div style="margin-top:8px;">
-        <span class="badge ${r.action==='deny'?'badge-danger':'badge-success'}">${r.action}</span>
+        <span class="badge ${r.action==='deny'?'badge-danger':'badge-success'}">${escapeHtml(r.action)}</span>
         ${r.reason ? '<span style="margin-left:8px;font-size:12px;color:var(--text-muted);">'+escapeHtml(r.reason)+'</span>' : ''}
       </div>
     </div>
@@ -561,7 +598,7 @@ function renderPreRules() {
       <div class="grid-3">
         <div><span class="rule-field">Toolkit</span><br><span class="rule-value">${escapeHtml(r.toolkit || '*')}</span></div>
         <div><span class="rule-field">Tool</span><br><span class="rule-value">${escapeHtml(r.tool || '*')}</span></div>
-        <div><span class="rule-field">Action</span><br><span class="badge ${r.action==='block'?'badge-danger':r.action==='rate_limit'?'badge-warning':'badge-success'}">${r.action}</span></div>
+        <div><span class="rule-field">Action</span><br><span class="badge ${r.action==='block'?'badge-danger':r.action==='rate_limit'?'badge-warning':'badge-success'}">${escapeHtml(r.action)}</span></div>
       </div>
       ${r.input_match ? '<div style="margin-top:4px;"><span class="rule-field">Input Match:</span> <code>'+escapeHtml(r.input_match)+'</code></div>' : ''}
       ${r.error_message ? '<div style="margin-top:4px;font-size:12px;color:var(--danger);">'+escapeHtml(r.error_message)+'</div>' : ''}
@@ -666,7 +703,7 @@ function renderPostRules() {
       <div class="grid-3">
         <div><span class="rule-field">Toolkit</span><br><span class="rule-value">${escapeHtml(r.toolkit || '*')}</span></div>
         <div><span class="rule-field">Tool</span><br><span class="rule-value">${escapeHtml(r.tool || '*')}</span></div>
-        <div><span class="rule-field">Action</span><br><span class="badge ${r.action==='block'?'badge-danger':'badge-success'}">${r.action}</span></div>
+        <div><span class="rule-field">Action</span><br><span class="badge ${r.action==='block'?'badge-danger':'badge-success'}">${escapeHtml(r.action)}</span></div>
       </div>
       ${r.output_match ? '<div style="margin-top:4px;"><span class="rule-field">Output Match:</span> <code>'+escapeHtml(r.output_match)+'</code></div>' : ''}
     </div>
@@ -782,7 +819,7 @@ async function testPII() {
     html += '<div style="margin-bottom:8px;"><strong>Redacted:</strong> <code>' + escapeHtml(result.redacted) + '</code></div>';
     html += '<table><tr><th>Type</th><th>Value Found</th></tr>';
     (result.scan.matches || []).forEach(m => {
-      html += '<tr><td><span class="badge badge-warning">' + m.type + '</span></td><td><code>' + escapeHtml(m.value) + '</code></td></tr>';
+      html += '<tr><td><span class="badge badge-warning">' + escapeHtml(m.type) + '</span></td><td><code>' + escapeHtml(m.value) + '</code></td></tr>';
     });
     html += '</table>';
     el.innerHTML = html;
@@ -816,7 +853,7 @@ function renderExperiments() {
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
         <strong>${escapeHtml(e.name)}</strong>
         <span class="badge ${e.enabled?'badge-success':'badge-danger'}">${e.enabled?'Active':'Inactive'}</span>
-        <span class="badge badge-info">${e.mode || 'ab'}</span>
+        <span class="badge badge-info">${escapeHtml(e.mode || 'ab')}</span>
       </div>
       <div class="grid-2">
         <div><span class="rule-field">Toolkit:</span> ${escapeHtml(e.toolkit)}</div>
@@ -827,7 +864,7 @@ function renderExperiments() {
         <div style="display:flex;gap:8px;margin-top:4px;flex-wrap:wrap;">
           ${(e.variants||[]).map(v => ` + "`" + `
             <div style="background:var(--card-bg);border:1px solid var(--border);border-radius:4px;padding:6px 10px;font-size:12px;">
-              <strong>${escapeHtml(v.name)}</strong> (${v.weight}%)
+              <strong>${escapeHtml(v.name)}</strong> (${escapeHtml(String(v.weight))}%)
               ${v.version ? '<br>v' + escapeHtml(v.version) : ''}
               ${v.server ? '<br>' + escapeHtml(v.server.uri) : ''}
             </div>
@@ -854,11 +891,11 @@ function experimentFormHTML(prefix, title, btnLabel, saveFn, e) {
     + '<div class="form-row"><div><label>Enabled</label><select id="' + prefix + '_enabled"><option value="true"' + enabledYes + '>Yes</option><option value="false"' + enabledNo + '>No</option></select></div><div></div></div>'
     + '<div class="form-section"><div class="form-section-title">Variant 1 (Control)</div>'
     + '<div class="form-row-3"><div><label>Name</label><input type="text" id="' + prefix + '_v1name" value="' + escapeAttr(v1.name||'control') + '"></div>'
-    + '<div><label>Weight (0-100)</label><input type="number" id="' + prefix + '_v1weight" value="' + (v1.weight!=null?v1.weight:80) + '" min="0" max="100"></div>'
+    + '<div><label>Weight (0-100)</label><input type="number" id="' + prefix + '_v1weight" value="' + escapeAttr(String(v1.weight!=null?v1.weight:80)) + '" min="0" max="100"></div>'
     + '<div><label>Version</label><input type="text" id="' + prefix + '_v1version" value="' + escapeAttr(v1.version||'') + '" placeholder="Optional"></div></div></div>'
     + '<div class="form-section"><div class="form-section-title">Variant 2 (Treatment)</div>'
     + '<div class="form-row-3"><div><label>Name</label><input type="text" id="' + prefix + '_v2name" value="' + escapeAttr(v2.name||'treatment') + '"></div>'
-    + '<div><label>Weight (0-100)</label><input type="number" id="' + prefix + '_v2weight" value="' + (v2.weight!=null?v2.weight:20) + '" min="0" max="100"></div>'
+    + '<div><label>Weight (0-100)</label><input type="number" id="' + prefix + '_v2weight" value="' + escapeAttr(String(v2.weight!=null?v2.weight:20)) + '" min="0" max="100"></div>'
     + '<div><label>Version</label><input type="text" id="' + prefix + '_v2version" value="' + escapeAttr(v2.version||'') + '" placeholder="Optional"></div></div>'
     + '<div><label>Server URI</label><input type="text" id="' + prefix + '_v2uri" value="' + escapeAttr((v2.server&&v2.server.uri)||'') + '" placeholder="Optional - route to different server"></div></div>'
     + '<div class="form-actions"><button class="btn btn-primary btn-sm" onclick="' + saveFn + '">' + btnLabel + '</button>'
@@ -952,9 +989,12 @@ async function fetchRegistryTools() {
     base_url: document.getElementById('registryUrl').value,
     api_key: document.getElementById('registryKey').value
   };
-  await api('PUT', '/config', config);
-
   const el = document.getElementById('registryTools');
+  const saved = await api('PUT', '/config', config);
+  if (saved.error) {
+    el.innerHTML = '<p style="color:var(--danger);">' + escapeHtml(saved.error) + '</p>';
+    return;
+  }
   el.innerHTML = '<p style="color:var(--text-muted);">Fetching tools...</p>';
   try {
     const result = await api('POST', '/registry/fetch');
@@ -970,12 +1010,12 @@ async function fetchRegistryTools() {
     html += '<table><tr><th>Toolkit</th><th>Tool</th><th>Description</th><th>Versions</th></tr>';
     result.tools.forEach(t => {
       const desc = t.description ? (t.description.length > 80 ? t.description.substring(0, 80) + '...' : t.description) : '';
-      html += '<tr><td>' + escapeHtml(t.toolkit) + '</td><td><strong>' + escapeHtml(t.name) + '</strong></td><td style="color:var(--text-muted);font-size:12px;">' + escapeHtml(desc) + '</td><td>' + (t.versions||[]).join(', ') + '</td></tr>';
+      html += '<tr><td>' + escapeHtml(t.toolkit) + '</td><td><strong>' + escapeHtml(t.name) + '</strong></td><td style="color:var(--text-muted);font-size:12px;">' + escapeHtml(desc) + '</td><td>' + escapeHtml((t.versions||[]).join(', ')) + '</td></tr>';
     });
     html += '</table>';
     el.innerHTML = html;
   } catch (err) {
-    el.innerHTML = '<p style="color:var(--danger);">Failed to fetch: ' + err.message + '</p>';
+    el.innerHTML = '<p style="color:var(--danger);">Failed to fetch: ' + escapeHtml(err.message) + '</p>';
   }
 }
 
@@ -1021,9 +1061,9 @@ async function refreshLogs() {
   el.innerHTML = logs.map((l, i) => {
     const cls = l.endpoint.includes('access') ? 'log-access' : l.endpoint.includes('pre') ? 'log-pre' : l.endpoint.includes('post') ? 'log-post' : 'log-health';
     let badges = '';
-    if (l.rule_match) badges += '<span class="badge badge-info">' + l.rule_match + '</span> ';
+    if (l.rule_match) badges += '<span class="badge badge-info">' + escapeHtml(l.rule_match) + '</span> ';
     if (l.pii_found) badges += '<span class="badge badge-warning">PII</span> ';
-    if (l.ab_variant) badges += '<span class="badge badge-info">A/B: ' + l.ab_variant + '</span> ';
+    if (l.ab_variant) badges += '<span class="badge badge-info">A/B: ' + escapeHtml(l.ab_variant) + '</span> ';
 
     const bodyJson = l.body ? JSON.stringify(l.body, null, 2) : null;
     const respJson = l.response ? JSON.stringify(l.response, null, 2) : null;
@@ -1043,7 +1083,7 @@ async function refreshLogs() {
     return '<div class="log-entry ' + cls + '" onclick="this.classList.toggle(\'expanded\')">'
       + '<div class="log-summary">'
       + '<span class="log-time">' + new Date(l.timestamp).toLocaleTimeString() + '</span>'
-      + '<span class="log-endpoint">' + l.endpoint + '</span>'
+      + '<span class="log-endpoint">' + escapeHtml(l.endpoint) + '</span>'
       + badges
       + '<span class="log-expand-icon">&#9654;</span>'
       + '</div>'
@@ -1064,7 +1104,7 @@ async function saveConfig() {
   if (result.message) {
     showToast('Configuration saved');
   } else {
-    showToast('Error saving config', 'error');
+    showToast(result.error || 'Error saving config', 'error');
   }
 }
 

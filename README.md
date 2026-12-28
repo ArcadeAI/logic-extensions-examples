@@ -2,6 +2,9 @@
 
 Example webhook servers implementing the CATE (Contextual Access for Tool Execution) hook system. These servers handle access control, pre-execution validation, and post-execution filtering for tool calls.
 
+> [!WARNING]
+> These servers are examples for learning and local development. They are not hardened for production. If you make one reachable from a network, set `-token` and a separate `-admin-token`, use TLS, and only expose the hook endpoints (`/health`, `/access`, `/pre`, `/post`).
+
 ## Examples
 
 ### Advanced Server (Full-Featured with Web UI)
