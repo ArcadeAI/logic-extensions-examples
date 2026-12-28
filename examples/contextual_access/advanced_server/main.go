@@ -60,6 +60,7 @@ type RequestLog struct {
 type ServerConfig struct {
 	Port       int
 	Token      string
+	AdminToken string
 	Verbose    bool
 	ConfigFile string
 
@@ -149,6 +150,39 @@ func (s *HookServer) logRequestFull(endpoint string, body, response interface{},
 	}
 }
 
+// redactForLog returns a copy of a hook request with PII removed from the tool
+// data. The log is readable from the dashboard, so with PII redaction enabled it
+// must not keep the original values.
+func (s *HookServer) redactForLog(req interface{}) interface{} {
+	cfg := s.cfgMgr.Get()
+	if cfg.PII == nil || !cfg.PII.Enabled {
+		return req
+	}
+	detector := NewPIIDetector(cfg.PII)
+
+	switch r := req.(type) {
+	case server.PreHookRequest:
+		r.Inputs = detector.RedactMap(r.Inputs)
+		return r
+	case server.PostHookRequest:
+		if r.Inputs != nil {
+			inputs := detector.RedactMap(*r.Inputs)
+			r.Inputs = &inputs
+		}
+		if r.Content != nil {
+			content := detector.RedactContent(*r.Content)
+			r.Content = &content
+		}
+		if r.ExecutionError != nil {
+			r.ExecutionError = strPtr(detector.RedactString(*r.ExecutionError))
+		}
+		r.Output = detector.RedactAny(r.Output)
+		return r
+	default:
+		return req
+	}
+}
+
 // GetLogs returns all logged requests.
 func (s *HookServer) GetLogs() []RequestLog {
 	s.mu.RLock()
@@ -213,7 +247,7 @@ func (s *HookServer) PreHook(c *gin.Context) {
 	}
 
 	resp, ruleMatch, abVariant := s.evaluatePreRules(req)
-	s.logRequestFull("/pre", req, resp, ruleMatch, false, abVariant)
+	s.logRequestFull("/pre", s.redactForLog(req), s.cfgMgr.masker.ForLog(resp), ruleMatch, false, abVariant)
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -233,7 +267,7 @@ func (s *HookServer) PostHook(c *gin.Context) {
 	}
 
 	resp, ruleMatch, piiFound := s.evaluatePostRules(req)
-	s.logRequestFull("/post", req, resp, ruleMatch, piiFound, "")
+	s.logRequestFull("/post", s.redactForLog(req), resp, ruleMatch, piiFound, "")
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -595,7 +629,7 @@ func (s *HookServer) applyPostRule(rule PostRule, req server.PostHookRequest) *s
 // =============================================================================
 
 func (s *HookServer) handleGetConfig(c *gin.Context) {
-	c.JSON(http.StatusOK, s.cfgMgr.Get())
+	c.JSON(http.StatusOK, s.cfgMgr.Masked())
 }
 
 func (s *HookServer) handleSetConfig(c *gin.Context) {
@@ -605,6 +639,10 @@ func (s *HookServer) handleSetConfig(c *gin.Context) {
 		return
 	}
 
+	if err := s.cfgMgr.Unmask(&cfg); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
 	s.cfgMgr.Update(&cfg)
 
 	// Save to file
@@ -631,15 +669,16 @@ func (s *HookServer) handleClearLogs(c *gin.Context) {
 func (s *HookServer) handleStatus(c *gin.Context) {
 	cfg := s.cfgMgr.Get()
 	c.JSON(http.StatusOK, gin.H{
-		"status":       "running",
-		"port":         s.serverCfg.Port,
-		"auth_enabled": s.serverCfg.Token != "",
-		"tls_enabled":  s.serverCfg.TLSEnabled,
-		"mtls_enabled": s.serverCfg.TLSEnabled && s.serverCfg.CAFile != "",
-		"config_file":  s.cfgMgr.ConfigPath(),
-		"pii_enabled":  cfg.PII != nil && cfg.PII.Enabled,
-		"ab_enabled":   cfg.ABTesting != nil && cfg.ABTesting.Enabled,
-		"log_count":    len(s.GetLogs()),
+		"status":             "running",
+		"port":               s.serverCfg.Port,
+		"auth_enabled":       s.serverCfg.Token != "",
+		"admin_auth_enabled": server.AdminToken(s.serverCfg.AdminToken, s.serverCfg.Token) != "",
+		"tls_enabled":        s.serverCfg.TLSEnabled,
+		"mtls_enabled":       s.serverCfg.TLSEnabled && s.serverCfg.CAFile != "",
+		"config_file":        s.cfgMgr.ConfigPath(),
+		"pii_enabled":        cfg.PII != nil && cfg.PII.Enabled,
+		"ab_enabled":         cfg.ABTesting != nil && cfg.ABTesting.Enabled,
+		"log_count":          len(s.GetLogs()),
 	})
 }
 
@@ -903,7 +942,7 @@ func printBanner(cfg *ServerConfig) {
 	fmt.Printf("  POST %s://localhost:%d/pre\n", protocol, cfg.Port)
 	fmt.Printf("  POST %s://localhost:%d/post\n", protocol, cfg.Port)
 	fmt.Println()
-	fmt.Println("API Endpoints:")
+	fmt.Printf("API Endpoints (auth %s):\n", authStatus(server.AdminToken(cfg.AdminToken, cfg.Token)))
 	fmt.Printf("  GET/PUT  %s://localhost:%d/api/config\n", protocol, cfg.Port)
 	fmt.Printf("  GET/DEL  %s://localhost:%d/api/logs\n", protocol, cfg.Port)
 	fmt.Printf("  GET      %s://localhost:%d/api/status\n", protocol, cfg.Port)
@@ -949,6 +988,7 @@ func main() {
 
 	flag.IntVar(&serverCfg.Port, "port", 8888, "Port to listen on")
 	flag.StringVar(&serverCfg.Token, "token", "", "Bearer token for authentication (empty = no auth)")
+	flag.StringVar(&serverCfg.AdminToken, "admin-token", "", "Bearer token for the admin routes (default: the -token value)")
 	flag.BoolVar(&serverCfg.Verbose, "verbose", true, "Log all requests to stdout")
 	flag.StringVar(&serverCfg.ConfigFile, "config", "", "Path to YAML configuration file")
 
@@ -1003,32 +1043,7 @@ func main() {
 	router := gin.New()
 	router.Use(gin.Recovery())
 
-	// Dashboard UI
-	router.GET("/", srv.serveDashboard)
-
-	// Webhook endpoints (from generated ServerInterface)
-	server.RegisterHandlers(router, srv)
-
-	// API endpoints
-	api := router.Group("/api")
-	{
-		api.GET("/config", srv.handleGetConfig)
-		api.PUT("/config", srv.handleSetConfig)
-		api.POST("/config", srv.handleSetConfig)
-		api.POST("/config/save", srv.handleSaveConfig)
-
-		api.GET("/logs", srv.handleGetLogs)
-		api.DELETE("/logs", srv.handleClearLogs)
-
-		api.GET("/status", srv.handleStatus)
-
-		api.POST("/registry/fetch", srv.handleFetchRegistryTools)
-
-		api.GET("/ab/stats", srv.handleGetABStats)
-		api.DELETE("/ab/stats", srv.handleResetABStats)
-
-		api.POST("/pii/test", srv.handleTestPII)
-	}
+	registerRoutes(router, srv)
 
 	printBanner(serverCfg)
 
@@ -1077,6 +1092,37 @@ func main() {
 		log.Printf("Forced shutdown: %v", err)
 	} else {
 		log.Println("Server stopped cleanly")
+	}
+}
+
+// registerRoutes attaches the dashboard, webhook, and admin API routes.
+func registerRoutes(router *gin.Engine, srv *HookServer) {
+	// Dashboard UI. The page holds no data; it asks for the admin token and sends
+	// it with each API request.
+	router.GET("/", srv.serveDashboard)
+
+	// Webhook endpoints (from generated ServerInterface)
+	server.RegisterHandlers(router, srv)
+
+	// API endpoints
+	api := router.Group("/api", server.RequireBearer(server.AdminToken(srv.serverCfg.AdminToken, srv.serverCfg.Token)), server.RequireJSON())
+	{
+		api.GET("/config", srv.handleGetConfig)
+		api.PUT("/config", srv.handleSetConfig)
+		api.POST("/config", srv.handleSetConfig)
+		api.POST("/config/save", srv.handleSaveConfig)
+
+		api.GET("/logs", srv.handleGetLogs)
+		api.DELETE("/logs", srv.handleClearLogs)
+
+		api.GET("/status", srv.handleStatus)
+
+		api.POST("/registry/fetch", srv.handleFetchRegistryTools)
+
+		api.GET("/ab/stats", srv.handleGetABStats)
+		api.DELETE("/ab/stats", srv.handleResetABStats)
+
+		api.POST("/pii/test", srv.handleTestPII)
 	}
 }
 

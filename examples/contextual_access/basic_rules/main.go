@@ -169,6 +169,7 @@ type RequestLog struct {
 type ServerConfig struct {
 	Port       int
 	Token      string
+	AdminToken string
 	Verbose    bool
 	ConfigFile string
 
@@ -185,6 +186,7 @@ type TestServer struct {
 	logs       []RequestLog
 	serverCfg  *ServerConfig
 	hookConfig *HookConfig
+	masker     *server.SecretMasker
 }
 
 // NewTestServer creates a new test server with default configuration.
@@ -192,6 +194,7 @@ func NewTestServer(serverCfg *ServerConfig) *TestServer {
 	ts := &TestServer{
 		logs:      make([]RequestLog, 0),
 		serverCfg: serverCfg,
+		masker:    server.NewSecretMasker(),
 		hookConfig: &HookConfig{
 			Health: &HealthConfig{Status: "healthy"},
 			Access: &AccessConfig{DefaultAction: "allow"},
@@ -386,7 +389,7 @@ func (ts *TestServer) PreHook(c *gin.Context) {
 	}
 
 	resp, ruleMatch := ts.evaluatePreRules(req)
-	ts.logRequest("/pre", req, resp, ruleMatch)
+	ts.logRequest("/pre", req, ts.masker.ForLog(resp), ruleMatch)
 	c.JSON(http.StatusOK, resp)
 }
 
@@ -670,23 +673,83 @@ func (ts *TestServer) handleClearLogs(c *gin.Context) {
 
 func (ts *TestServer) handleStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
-		"status":        "running",
-		"port":          ts.serverCfg.Port,
-		"auth_enabled":  ts.serverCfg.Token != "",
-		"tls_enabled":   ts.serverCfg.TLSEnabled,
-		"mtls_enabled":  ts.serverCfg.TLSEnabled && ts.serverCfg.CAFile != "",
-		"config_file":   ts.serverCfg.ConfigFile,
-		"request_count": len(ts.GetLogs()),
+		"status":             "running",
+		"port":               ts.serverCfg.Port,
+		"auth_enabled":       ts.serverCfg.Token != "",
+		"admin_auth_enabled": server.AdminToken(ts.serverCfg.AdminToken, ts.serverCfg.Token) != "",
+		"tls_enabled":        ts.serverCfg.TLSEnabled,
+		"mtls_enabled":       ts.serverCfg.TLSEnabled && ts.serverCfg.CAFile != "",
+		"config_file":        ts.serverCfg.ConfigFile,
+		"request_count":      len(ts.GetLogs()),
 	})
 }
 
+// maskedConfig returns a copy of the configuration with injected secrets masked.
+func (ts *TestServer) maskedConfig() *HookConfig {
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+
+	cfg := *ts.hookConfig
+	if cfg.Pre != nil {
+		pre := *cfg.Pre
+		pre.Rules = append([]PreRule{}, pre.Rules...)
+		for i, rule := range pre.Rules {
+			if rule.Override != nil {
+				override := *rule.Override
+				override.Secrets = ts.masker.MaskMap(override.Secrets)
+				pre.Rules[i].Override = &override
+			}
+		}
+		cfg.Pre = &pre
+	}
+	return &cfg
+}
+
+// unmaskConfig replaces masked secrets in a client-supplied configuration with
+// the stored values.
+func (ts *TestServer) unmaskConfig(cfg *HookConfig) error {
+	if cfg.Pre == nil {
+		return nil
+	}
+	ts.mu.RLock()
+	defer ts.mu.RUnlock()
+
+	var stored []string
+	if ts.hookConfig.Pre != nil {
+		for _, rule := range ts.hookConfig.Pre.Rules {
+			if rule.Override != nil {
+				for _, value := range rule.Override.Secrets {
+					stored = append(stored, value)
+				}
+			}
+		}
+	}
+	for i, rule := range cfg.Pre.Rules {
+		if rule.Override == nil {
+			continue
+		}
+		for name, value := range rule.Override.Secrets {
+			secret, err := ts.masker.Unmask(value, stored)
+			if err != nil {
+				return fmt.Errorf("pre.rules[%d].override.secrets.%s: %w", i, name, err)
+			}
+			rule.Override.Secrets[name] = secret
+		}
+	}
+	return nil
+}
+
 func (ts *TestServer) handleGetConfig(c *gin.Context) {
-	c.JSON(http.StatusOK, ts.GetConfig())
+	c.JSON(http.StatusOK, ts.maskedConfig())
 }
 
 func (ts *TestServer) handleSetConfig(c *gin.Context) {
 	var cfg HookConfig
 	if err := c.ShouldBindJSON(&cfg); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := ts.unmaskConfig(&cfg); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
@@ -718,6 +781,7 @@ func main() {
 
 	flag.IntVar(&serverCfg.Port, "port", 8888, "Port to listen on")
 	flag.StringVar(&serverCfg.Token, "token", "", "Bearer token for authentication (empty = no auth)")
+	flag.StringVar(&serverCfg.AdminToken, "admin-token", "", "Bearer token for the admin routes (default: the -token value)")
 	flag.BoolVar(&serverCfg.Verbose, "verbose", true, "Log all requests to stdout")
 	flag.StringVar(&serverCfg.ConfigFile, "config", "", "Path to YAML configuration file")
 
@@ -753,16 +817,7 @@ func main() {
 	router := gin.New()
 	router.Use(gin.Recovery())
 
-	// Register webhook handlers from generated code
-	server.RegisterHandlers(router, ts)
-
-	// Debug/admin endpoints
-	router.GET("/_logs", ts.handleGetLogs)
-	router.DELETE("/_logs", ts.handleClearLogs)
-	router.GET("/_status", ts.handleStatus)
-	router.GET("/_config", ts.handleGetConfig)
-	router.PUT("/_config", ts.handleSetConfig)
-	router.POST("/_config", ts.handleSetConfig)
+	registerRoutes(router, ts)
 
 	printBanner(serverCfg)
 
@@ -790,6 +845,21 @@ func main() {
 			log.Fatal("Failed to start server:", err)
 		}
 	}
+}
+
+// registerRoutes attaches the webhook and admin routes.
+func registerRoutes(router *gin.Engine, ts *TestServer) {
+	// Register webhook handlers from generated code
+	server.RegisterHandlers(router, ts)
+
+	// Debug/admin endpoints
+	admin := router.Group("/", server.RequireBearer(server.AdminToken(ts.serverCfg.AdminToken, ts.serverCfg.Token)), server.RequireJSON())
+	admin.GET("/_logs", ts.handleGetLogs)
+	admin.DELETE("/_logs", ts.handleClearLogs)
+	admin.GET("/_status", ts.handleStatus)
+	admin.GET("/_config", ts.handleGetConfig)
+	admin.PUT("/_config", ts.handleSetConfig)
+	admin.POST("/_config", ts.handleSetConfig)
 }
 
 // buildTLSConfig creates a TLS configuration for the server.
@@ -884,7 +954,7 @@ func printBanner(cfg *ServerConfig) {
 	fmt.Printf("  POST %s://localhost:%d/pre     - Pre-execution hook\n", protocol, cfg.Port)
 	fmt.Printf("  POST %s://localhost:%d/post    - Post-execution hook\n", protocol, cfg.Port)
 	fmt.Println()
-	fmt.Println("Admin Endpoints:")
+	fmt.Printf("Admin Endpoints (auth %s):\n", authStatus(server.AdminToken(cfg.AdminToken, cfg.Token)))
 	fmt.Printf("  GET    %s://localhost:%d/_status  - Server status\n", protocol, cfg.Port)
 	fmt.Printf("  GET    %s://localhost:%d/_logs    - View request logs\n", protocol, cfg.Port)
 	fmt.Printf("  DELETE %s://localhost:%d/_logs    - Clear request logs\n", protocol, cfg.Port)

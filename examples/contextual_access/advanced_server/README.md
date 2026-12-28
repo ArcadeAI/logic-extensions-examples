@@ -2,6 +2,9 @@
 
 A comprehensive hook server with a web dashboard for managing access rules, PII redaction, and A/B testing. All three hook points (access, pre-execution, post-execution) are fully supported with configurable behavior stored in a YAML file.
 
+> [!WARNING]
+> These servers are examples for learning and local development. They are not hardened for production. If you make one reachable from a network, set `-token` and a separate `-admin-token`, use TLS, and only expose the hook endpoints (`/health`, `/access`, `/pre`, `/post`).
+
 ## Features
 
 ### 1. Basic Rules (Access, Pre, Post)
@@ -41,7 +44,7 @@ go run ./examples/contextual_access/advanced_server
 go run ./examples/contextual_access/advanced_server -config ./examples/contextual_access/advanced_server/example-config.yaml
 
 # Run with authentication
-go run ./examples/contextual_access/advanced_server -token "my-secret-token"
+go run ./examples/contextual_access/advanced_server -token "my-secret-token" -admin-token "my-admin-token"
 
 # Run with TLS
 go run ./examples/contextual_access/advanced_server -tls -cert server.crt -key server.key
@@ -54,7 +57,8 @@ Then open `http://localhost:8888/` in your browser to access the dashboard.
 | Flag       | Default            | Description                                          |
 | ---------- | ------------------ | ---------------------------------------------------- |
 | `-port`    | `8888`             | Port to listen on                                    |
-| `-token`   | `""`               | Bearer token for authentication (empty = no auth)    |
+| `-token`   | `""`               | Bearer token for the hook endpoints (empty = no auth) |
+| `-admin-token` | `-token` value | Bearer token for the `/api` routes and dashboard. Set it so the token you give the engine does not also grant admin access |
 | `-verbose` | `true`             | Log all requests to stdout                           |
 | `-config`  | `""`               | Path to YAML configuration file (enables hot-reload) |
 | `-tls`     | `false`            | Enable TLS/HTTPS                                     |
@@ -90,6 +94,12 @@ See [example-config.yaml](example-config.yaml) for a full example with all optio
 | GET    | `/`  | Web dashboard  |
 
 ### API Endpoints
+
+When `-admin-token` or `-token` is set, these routes need `Authorization: Bearer <token>`, and the dashboard asks for the token when it loads. Request bodies must be `application/json`.
+
+Responses from `GET /api/config` contain placeholders (`masked:...`) instead of the registry API key and injected secrets. Send a placeholder back unchanged to keep the stored value. Placeholders stop working when the server restarts, and the registry key must be entered again if you change its `base_url`.
+
+With PII redaction enabled, the request log stores redacted tool inputs and outputs.
 
 | Method     | Path                  | Description                         |
 | ---------- | --------------------- | ----------------------------------- |

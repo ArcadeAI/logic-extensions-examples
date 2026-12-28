@@ -2,6 +2,9 @@
 
 A configurable test server for validating the CATE webhook hook system. It implements all webhook endpoints (`/health`, `/access`, `/pre`, `/post`) with configurable behavior, request logging, and rule-based blocking/modification.
 
+> [!WARNING]
+> These servers are examples for learning and local development. They are not hardened for production. If you make one reachable from a network, set `-token` and a separate `-admin-token`, use TLS, and only expose the hook endpoints (`/health`, `/access`, `/pre`, `/post`).
+
 ## Quick Start
 
 ```bash
@@ -9,7 +12,7 @@ A configurable test server for validating the CATE webhook hook system. It imple
 go run ./examples/contextual_access/basic_rules
 
 # Run with authentication
-go run ./examples/contextual_access/basic_rules -token "my-secret-token"
+go run ./examples/contextual_access/basic_rules -token "my-secret-token" -admin-token "my-admin-token"
 
 # Run with configuration file (enables blocking/modification rules)
 go run ./examples/contextual_access/basic_rules -config ./examples/contextual_access/basic_rules/example-config.yaml
@@ -20,7 +23,8 @@ go run ./examples/contextual_access/basic_rules -config ./examples/contextual_ac
 | Flag       | Default | Description                                          |
 | ---------- | ------- | ---------------------------------------------------- |
 | `-port`    | `8888`  | Port to listen on                                    |
-| `-token`   | `""`    | Bearer token for authentication (empty = no auth)    |
+| `-token`   | `""`    | Bearer token for the hook endpoints (empty = no auth) |
+| `-admin-token` | `-token` value | Bearer token for the admin endpoints. Set it so the token you give the engine does not also grant admin access |
 | `-verbose` | `true`  | Log all requests to stdout                           |
 | `-config`  | `""`    | Path to YAML configuration file (enables hot-reload) |
 
@@ -149,6 +153,8 @@ When using a config file, the server watches for changes and automatically reloa
 
 ### Admin Endpoints
 
+When `-admin-token` or `-token` is set, these routes need `Authorization: Bearer <token>`. Request bodies must be `application/json`. Injected secrets are returned as placeholders (`masked:...`); send a placeholder back unchanged to keep the stored value.
+
 | Method | Path       | Description                 |
 | ------ | ---------- | --------------------------- |
 | GET    | `/_status` | Server status               |
@@ -158,6 +164,8 @@ When using a config file, the server watches for changes and automatically reloa
 | PUT    | `/_config` | Update configuration (JSON) |
 
 ## Testing Examples
+
+These commands assume a server started without a token. Otherwise, add `-H "Authorization: Bearer <admin token>"`.
 
 ### Block a User via API
 

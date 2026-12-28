@@ -339,6 +339,17 @@ func strPtr(s string) *string { return &s }
 
 func responseCodePtr(c server.ResponseCode) *server.ResponseCode { return &c }
 
+// registerRoutes attaches the webhook and admin routes.
+func registerRoutes(router *gin.Engine, srv *ABServer, adminToken string) {
+	// Webhook endpoints
+	server.RegisterHandlers(router, srv)
+
+	// Admin endpoints
+	admin := router.Group("/", server.RequireBearer(adminToken))
+	admin.GET("/stats", srv.handleGetStats)
+	admin.POST("/registry/fetch", srv.handleFetchTools)
+}
+
 // =============================================================================
 // Main
 // =============================================================================
@@ -347,11 +358,13 @@ func main() {
 	var (
 		port       int
 		token      string
+		adminToken string
 		configFile string
 	)
 
 	flag.IntVar(&port, "port", 8888, "Port to listen on")
 	flag.StringVar(&token, "token", "", "Bearer token for authentication")
+	flag.StringVar(&adminToken, "admin-token", "", "Bearer token for the admin routes (default: the -token value)")
 	flag.StringVar(&configFile, "config", "", "Path to YAML config with experiments")
 	flag.Parse()
 
@@ -385,12 +398,7 @@ func main() {
 	router := gin.New()
 	router.Use(gin.Recovery())
 
-	// Webhook endpoints
-	server.RegisterHandlers(router, srv)
-
-	// Admin endpoints
-	router.GET("/stats", srv.handleGetStats)
-	router.POST("/registry/fetch", srv.handleFetchTools)
+	registerRoutes(router, srv, server.AdminToken(adminToken, token))
 
 	addr := fmt.Sprintf(":%d", port)
 	fmt.Printf("\nA/B Testing Hook Server listening on %s\n", addr)

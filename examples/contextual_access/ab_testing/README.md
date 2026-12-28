@@ -2,6 +2,9 @@
 
 A minimal hook server that demonstrates how to **A/B test and canary-deploy tool versions** by routing tool calls to different servers.
 
+> [!WARNING]
+> These servers are examples for learning and local development. They are not hardened for production. If you make one reachable from a network, set `-token` and a separate `-admin-token`, use TLS, and only expose the hook endpoints (`/health`, `/access`, `/pre`, `/post`).
+
 ## What It Shows
 
 - **Pre-execution hook**: Route tool calls to different servers/versions based on experiment config
@@ -16,6 +19,8 @@ A minimal hook server that demonstrates how to **A/B test and canary-deploy tool
 # Run with experiment config
 go run ./examples/contextual_access/ab_testing -config ./examples/contextual_access/ab_testing/example-config.yaml
 ```
+
+If you set `-token` or `-admin-token`, `/stats` and `/registry/fetch` need `Authorization: Bearer <token>`. They use `-admin-token` if it is set, otherwise `-token`.
 
 ## Config File Format
 
